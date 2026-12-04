@@ -17,7 +17,6 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -32,6 +31,7 @@ from transformers import (
 )
 
 from calibration import SimpleTemperatureScaler, TokenLogProbRecorder
+from common import strip_think_tags, utc_now
 from config import ChatConfig
 from model_files import find_pending_downloads, report_pending_downloads
 from tools import calculator
@@ -61,16 +61,6 @@ FEW_SHOT_EXAMPLES: List[List[Dict[str, str]]] = [
         {"role": "assistant", "content": "GPT-3 is a large language model released by OpenAI in 2020. It is a decoder-only transformer with about **175 billion parameters**."},
     ],
 ]
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def strip_think_tags(text: str) -> str:
-    text = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"<think\b[^>]*>.*$", "", text, flags=re.DOTALL | re.IGNORECASE)
-    return re.sub(r"</?think\s*>", "", text, flags=re.IGNORECASE).strip()
 
 
 class ChatEngine:

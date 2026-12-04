@@ -1,6 +1,87 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
+
+PROJECT_DIR = Path(__file__).resolve().parent
+
+# Model id used by the web app for the local Qwen engine (as opposed to a Claude model id).
+LOCAL_MODEL_ID = "local"
+# Web-app model ids for OpenRouter models are this prefix + the OpenRouter id,
+# e.g. "openrouter:openai/gpt-6.2-sol".
+OPENROUTER_PREFIX = "openrouter:"
+
+
+@dataclass
+class CloudConfig:
+    """Configuration for cloud (Claude) models. API keys come from .env, never from here."""
+
+    default_model: str = "claude-sonnet-5-5"
+    # Model id -> label shown in the model picker.
+    models: Dict[str, str] = field(default_factory=lambda: {
+        "claude-sonnet-5-5": "Claude Sonnet 5.5",
+        "claude-opus-5-5": "Claude Opus 5.5",
+    })
+    effort_levels: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+    # Sent explicitly on every request: the API default differs per model
+    # (Sonnet 5.5 defaults to high, Opus 5.5 to medium).
+    default_effort: str = "high"
+    max_tokens: int = 64000  # requests are streamed, so a large output cap is safe
+    # Server-side refusal fallback: if a safety classifier declines, the API
+    # re-runs the request on a fallback model it picks per refusal category.
+    use_refusal_fallback: bool = True
+    # Web search (Tavily) tool, offered only when TAVILY_API_KEY is set.
+    web_search_max_results: int = 5
+    web_search_max_rounds: int = 5  # search requests allowed per answer
+    web_search_snippet_chars: int = 2_000  # per result passed to the model
+    # Calculator tool (the local model's restricted calculator, tools/calculator.py).
+    enable_calculator: bool = True
+    calculator_max_calls: int = 10  # calculator calls allowed per answer
+    calculator_timeout_seconds: float = 5.0  # compute time per expression
+    # run_python tool: short verification scripts in a locked-down process
+    # (tools/python_sandbox.py). Windows checks the CPU limit periodically, so a
+    # runaway script can overrun it by a few seconds; the wall-clock limit is exact.
+    enable_python: bool = True
+    python_max_runs: int = 6  # scripts allowed per answer
+    python_cpu_seconds: float = 10.0
+    python_wall_seconds: float = 20.0
+    python_memory_mb: int = 512
+    python_max_output_chars: int = 8_000
+    python_max_code_chars: int = 6_000
+    # System prompt shared by Claude and OpenRouter models ({identity} names the
+    # model, {tools} describes the tools it has).
+    system_prompt_path: Path = field(
+        default_factory=lambda: PROJECT_DIR / "prompts" / "system_prompt.md"
+    )
+
+
+@dataclass
+class OpenRouterConfig:
+    """OpenRouter: one API key (OPENROUTER_API_KEY in .env) for models from many vendors.
+
+    Tool settings (web search, calculator) and the system prompt come from CloudConfig.
+    """
+
+    base_url: str = "https://openrouter.ai/api/v1"
+    # Listed first in the OpenRouter group, and the app's default model when
+    # OPENROUTER_API_KEY is set but ANTHROPIC_API_KEY is not.
+    default_model: str = "nvidia/nemotron-3.5-super-vl:free"
+    # Models listed in the picker (OpenRouter ids). OPENROUTER_MODELS in .env
+    # (comma-separated) replaces this list; default_model is always included.
+    # Any other model from OpenRouter's catalogue can be added from the UI with
+    # "Other OpenRouter model…".
+    models: Tuple[str, ...] = (
+        "nvidia/nemotron-3.5-super-vl:free",
+        "openai/gpt-6.2-sol",
+        "google/gemini-3.8-flash",
+        "x-ai/grok-4.7",
+        "moonshotai/kimi-k3.1-pro",
+        "deepseek/deepseek-v4.1-flash",
+    )
+    # Output cap per request; lowered to the model's own limit when the catalogue gives one.
+    max_tokens: int = 32_000
+    catalogue_ttl_seconds: int = 3_600  # how long the fetched model catalogue is reused
+    read_timeout_seconds: float = 300.0  # longest silence allowed while a response streams
+    app_title: str = "Local Qwen Chat"  # sent as X-OpenRouter-Title (app attribution)
 
 
 @dataclass

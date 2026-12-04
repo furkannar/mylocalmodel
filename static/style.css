@@ -593,3 +593,167 @@ h1 {
         padding: 1rem;
     }
 }
+
+/* Model / effort pickers */
+.model-select {
+    max-width: 240px;
+}
+
+.openrouter-picker {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+.openrouter-picker[hidden] {
+    display: none;
+}
+
+.openrouter-search {
+    cursor: text;
+    width: 240px;
+    max-width: 60vw;
+}
+
+.picker-button {
+    padding: 0.3rem 0.6rem;
+    border: 1px solid #d1d5db;
+    border-radius: 0.4rem;
+    background: white;
+    color: #374151;
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+.picker-button:hover {
+    background: #f3f4f6;
+}
+
+.picker-button[hidden] {
+    display: none;
+}
+
+.voice-select:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+/* Collapsible thinking (<think> blocks) */
+.think-block {
+    border: 1px solid #e9d5ff;
+    border-radius: 0.5rem;
+    background: #faf5ff;
+    padding: 0.55rem 0.9rem;
+    color: #4c1d95;
+    font-size: 0.85rem;
+}
+
+.think-block summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: #6d28d9;
+    user-select: none;
+}
+
+.think-block[open] summary {
+    margin-bottom: 0.4rem;
+}
+
+.think-content {
+    color: #4b5563;
+    line-height: 1.55;
+    max-height: 420px;
+    overflow-y: auto;
+}
+
+.think-content.live {
+    white-space: pre-wrap; /* streamed as plain text; rendered as Markdown when the turn ends */
+}
+
+.think-content p {
+    margin: 0 0 0.5rem;
+}
+
+/* Web search cards */
+.search-results {
+    margin: 0.25rem 0 0;
+    padding-left: 1.25rem;
+    line-height: 1.6;
+}
+
+.search-results a {
+    color: #2563eb;
+    text-decoration: none;
+}
+
+.search-results a:hover {
+    text-decoration: underline;
+}
+
+.search-host {
+    color: #9ca3af;
+    font-size: 0.8rem;
+}
+
+.turn-notice {
+    color: #92400e;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 0.5rem;
+    padding: 0.45rem 0.8rem;
+    font-size: 0.8rem;
+}
+
+@media (max-width: 760px) {
+    .header-content {
+        flex-wrap: wrap;
+        gap: 0.5rem;
+    }
+
+    .header-controls {
+        flex-wrap: wrap;
+    }
+}
+
+/* Sandboxed Python checks (run_python) */
+.python-card .python-section {
+    margin-top: 0.5rem;
+}
+
+.python-label {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #4b5563;
+    margin-bottom: 0.2rem;
+}
+
+.python-card pre {
+    margin: 0;
+    padding: 0.5rem 0.65rem;
+    border-radius: 0.4rem;
+    background: #0f172a;
+    color: #e2e8f0;
+    font-size: 0.8rem;
+    line-height: 1.4;
+    max-height: 320px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.python-card pre.python-output {
+    background: #f8fafc;
+    color: #0f172a;
+    border: 1px solid #e2e8f0;
+}
+
+.python-card pre.python-error {
+    background: #fef2f2;
+    color: #991b1b;
+    border: 1px solid #fecaca;
+}
+
+.python-stats {
+    font-size: 0.75rem;
+    color: #6b7280;
+}

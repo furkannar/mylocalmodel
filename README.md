@@ -2,6 +2,8 @@
 
 A CUDA-based chat application for Qwen instruct models, with both a command-line interface and a browser-based chat interface. Each turn samples multiple responses, ranks them by temperature-scaled, length-normalized token log-likelihood, and returns the highest-scoring response.
 
+The web chat can also answer with Claude cloud models (Claude Sonnet 5.5 by default, or Claude Opus 5.5) with selectable reasoning effort, collapsible thinking, and optional Tavily web search, and with hundreds of other models (GPT, Gemini, Grok, DeepSeek, and more) through [OpenRouter](#openrouter-models). The local model is loaded only when you send it a message. See [Cloud models (Claude)](#cloud-models-claude).
+
 ## Features
 
 - Uses the Qwen chat template for system prompts and multi-turn conversation history.
@@ -24,6 +26,13 @@ A CUDA-based chat application for Qwen instruct models, with both a command-line
 - Renders collapsible RAG reference cards in the browser chat showing retrieved Wikipedia QA pairs, question, answer, cosine distance, and similarity score.
 - **Text-to-Speech (TTS)** integration using Kokoro ONNX for streaming audio playback in the web interface.
 - Keeps conversation contents, calculator audit logs, and RAG cache indices in local files excluded from Git.
+- **Cloud models in the web chat**: Claude Sonnet 5.5 (default) or Claude Opus 5.5, picked per message, with a reasoning-effort selector (`low` to `max`). Answers stream live; Claude's thinking is shown in collapsible `<think>` blocks.
+- **OpenRouter models**, when `OPENROUTER_API_KEY` is set: a short list in the picker, plus a search over OpenRouter's whole catalogue. Each model's own reasoning-effort levels are offered.
+- **Web search for cloud models** through Tavily, when `TAVILY_API_KEY` is set. Each search appears as a card with its result links.
+- **Calculator for cloud models**: Claude and OpenRouter models that support tools can call the same restricted calculator as the local model, to compute or check numbers, derivatives, integrals, and limits.
+- **Python checks for cloud models** (ReAct-style): the model can run short verification scripts with numpy, sympy, scipy, and mpmath in a locked-down process, read the output, and continue. Scripts are limited to light work: no files, network, or child processes, and capped memory, CPU, and run time.
+- **Lazy local model**: the web app starts without loading torch or the Qwen model; they load on the first message sent to the local model.
+- API keys are read from a `.env` file that Git ignores (`.env.example` shows the format).
 
 ## Examples
 
@@ -99,7 +108,7 @@ python run.py
 
 The default model is `Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF`, using its `q4_k_m` file. Transformers downloads the model from Hugging Face on the first run unless `local_model_path` is set in `config.py` to a local Transformers model directory. Type `quit` or `exit` to end the session.
 
-To use the web chat with the conversation sidebar, start the API and UI with `python web_backend.py`, then open `http://127.0.0.1:8000` in your browser. The server listens on `127.0.0.1` only, so other machines on your network cannot read or delete your conversations. To expose it deliberately, set `LOCALQWEN_HOST=0.0.0.0` (and optionally `LOCALQWEN_PORT`) before starting it.
+To use the web chat with the conversation sidebar, put your API keys in `.env` (see [Cloud models (Claude)](#cloud-models-claude); the local model needs no key), start the API and UI with `python web_backend.py`, then open `http://127.0.0.1:8000` in your browser. Pick the model in the header: Claude Sonnet 5.5 is the default (or Nemotron 3.5 Super VL through OpenRouter if only `OPENROUTER_API_KEY` is set). The server listens on `127.0.0.1` only, so other machines on your network cannot read or delete your conversations. To expose it deliberately, set `LOCALQWEN_HOST=0.0.0.0` (and optionally `LOCALQWEN_PORT`) before starting it.
 
 ### First run and downloads
 
@@ -112,7 +121,7 @@ Downloading 3 missing item(s) in parallel:
   - RAG dataset FreedomIntelligence/RAG-Instruct, first 12000 rows (to build the index) (streamed, not stored on disk)
 ```
 
-The LLM and the RAG retriever then download and load concurrently; in the web app the Kokoro TTS files do too, without delaying server startup. If a drive has less free space than the downloads need (plus 10%), a warning suggests freeing space or pointing `HF_HOME` at another drive. Files that are already present are never downloaded again. Hugging Face models go to the Hugging Face cache (`HF_HOME`, by default `~/.cache/huggingface`), TTS files to `tools/tts_cache/`, and the RAG index to `tools/rag_cache/`.
+The LLM and the RAG retriever then download and load concurrently. The CLI does this at startup; the web app does it on the first message sent to the local model (the Kokoro TTS files download in the background at server startup). If a drive has less free space than the downloads need (plus 10%), a warning suggests freeing space or pointing `HF_HOME` at another drive. Files that are already present are never downloaded again. Hugging Face models go to the Hugging Face cache (`HF_HOME`, by default `~/.cache/huggingface`), TTS files to `tools/tts_cache/`, and the RAG index to `tools/rag_cache/`.
 
 ## Configuration
 
@@ -156,6 +165,76 @@ Edit the defaults in `config.py` (`ChatConfig`) before launching. Common setting
 | `cache_dir` | `tools/rag_cache` | Where the embedding index is cached |
 
 Lower `best_of_n` or `max_new_tokens` to reduce GPU memory use and generation time. Increasing `best_of_n` samples more candidates, but does not guarantee a better answer; selection relies on the model's own token likelihoods. The `sdpa` attention setting uses PyTorch's scaled dot product attention, which can dispatch to its fused Flash Attention CUDA kernel when the GPU, dtype, and installed PyTorch build support it; otherwise PyTorch selects another supported SDPA kernel. This is distinct from Dao-AILab's standalone FlashAttention-2 package, whose maintainers describe Windows support as experimental.
+
+## Cloud models (Claude)
+
+The web chat can send a message to Claude instead of the local model. Choose the model in the header for each message:
+
+| Model | Id | Notes |
+| --- | --- | --- |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5` | Default. Fast and capable. |
+| Claude Opus 5.5 | `claude-opus-5-5` | Most capable in the picker; costs about twice as much per token. |
+| Local Qwen | `local` | Loaded on its first message (GPU). This choice is not restored after a page reload, so the model only loads when you pick it. |
+
+### API keys (`.env`)
+
+Copy `.env.example` to `.env` and fill in:
+
+```dotenv
+ANTHROPIC_API_KEY=   # required for Claude
+TAVILY_API_KEY=      # optional: enables web search for Claude and OpenRouter models
+OPENROUTER_API_KEY=  # optional: enables OpenRouter models
+OPENROUTER_MODELS=   # optional: comma-separated OpenRouter ids for the picker
+```
+
+`.env` is listed in `.gitignore`. Variables already set in your shell take precedence over `.env`. Restart the server after editing it.
+
+### Reasoning effort and thinking
+
+The **Effort** picker sets `output_config.effort` (`low`, `medium`, `high`, `xhigh`, `max`; default `high`). Higher effort thinks longer, gives better answers on hard problems, and uses more tokens. Claude uses adaptive thinking: it decides how much to think within that effort. Its reasoning summaries stream into a "Thinking…" block that collapses to "Thought for N s" when it ends. They are saved in the conversation as `<think>…</think>` segments before the answer, and the UI renders every such segment as a collapsible block. Thinking is removed from the history sent back to any model on later turns, so a conversation can switch between Claude, OpenRouter models, and the local model.
+
+### System prompt
+
+The cloud models' instructions are in `prompts/system_prompt.md` (shared by Claude and OpenRouter models): how to calibrate depth, handle ambiguity, be candid about uncertainty, write code and math, and format for this UI (Markdown, KaTeX, read-aloud TTS). `{identity}` (which model it is), `{tools}` (the tools it has and how to use them), and `{date}` are filled in per request. Edit the file and restart to change them. Cloud settings (models, default effort, output limit, and the search, calculator, and Python limits) are in `CloudConfig` in `config.py`.
+
+### Web search (Tavily)
+
+With `TAVILY_API_KEY` set, Claude (and every OpenRouter model that supports tools) gets a `web_search` tool. Web search is for cloud models only: the local model never gets it. The model decides when to search; the server runs the Tavily query and returns titles, URLs, dates, and page extracts. The model is told to cite the sources it uses. Up to `web_search_max_rounds` (default 5) searches run per answer, in parallel when the model requests several at once.
+
+### Calculator
+
+Cloud models also get a `calculator` tool: the same restricted calculator the local model uses (see [Calculator tool](#calculator-tool) and [Calculator safeguards](#calculator-safeguards)), with the same whitelist and a separate worker process. The model decides when to use it, for example to check a numeric result or a derivative, integral, or limit instead of working it out by hand. Each call appears as a 🧮 card with the expression and result, and is logged to `calculator_calls.jsonl` with the model id. Limits per answer: `calculator_max_calls` (default 10) calls and `calculator_timeout_seconds` (default 5) of compute per expression. Set `enable_calculator = False` in `CloudConfig` to turn it off. OpenRouter models without tool support get neither tool. The calculator has no infinity symbol, so improper integrals and limits at infinity are not supported.
+
+### Python checks (`run_python`)
+
+Cloud models that support tools also get `run_python`, for short scripts that verify a claim: a numeric result, a symbolic identity or integral (SymPy, including `sympy.oo`), eigenvalues, a quick numerical integral or ODE solve, a units sanity check. The model is told to work ReAct-style: think about what would confirm or refute a claim, run a small check, read the output, and continue or fix its reasoning. Each run appears as a 🐍 card with its purpose, code, output, and the CPU time and memory it used, and is logged to `python_runs.jsonl` (ignored by Git).
+
+The tool is for light checks, not pipelines, and that is enforced, not just requested (`tools/python_sandbox.py`):
+
+- **Static checks** before running: at most 6,000 characters; imports only from a small allowlist (math, fractions, decimal, statistics, itertools, collections, numpy, sympy, scipy, mpmath, and a few other small standard modules); no `open`, `exec`, `eval`, `__import__`, `getattr`, or dunder-attribute access.
+- **Runtime guards** in the child process: an audit hook, installed after the allowed libraries load, blocks writing files, reading files outside the Python installation (so `.env` and your files are out of reach), listing folders, network access, starting processes, and `ctypes`.
+- **Operating-system limits**: on Windows, a Job Object caps memory (512 MB) and CPU time (about 10 s; Windows enforces this periodically, so a runaway loop can overrun by a few seconds), allows no child processes, and kills the process when the run ends. On Linux and macOS, resource limits do the same. A 20 s wall-clock limit and an 8,000-character output cap apply everywhere.
+- **Isolation**: every run is a fresh process (`python -I`) with no API keys in its environment and an empty temporary working directory that is deleted afterwards. Scripts run one at a time, and at most `python_max_runs` (default 6) per answer.
+
+These layers make the tool safe for its purpose, but they are not a full virtual-machine sandbox. Set `enable_python = False` in `CloudConfig` to turn it off.
+
+### Refusals
+
+Requests opt into the API's server-side refusal fallback (`fallbacks: "default"`): if a safety classifier declines a request, the API retries it on a fallback model, and the UI notes the switch. If every model declines, the app says that Claude declined instead of showing a partial answer.
+
+### OpenRouter models
+
+[OpenRouter](https://openrouter.ai) gives one API key for models from many vendors. With `OPENROUTER_API_KEY` set, the picker gets a **Cloud · OpenRouter** group:
+
+- **The default OpenRouter model** is NVIDIA Nemotron 3.5 Super VL (free), `nvidia/nemotron-3.5-super-vl:free` (`OpenRouterConfig.default_model`). It is always listed first, and it becomes the app's default model when `OPENROUTER_API_KEY` is set but `ANTHROPIC_API_KEY` is not. Free models on OpenRouter have tighter rate limits than paid ones.
+- **The other listed models** come from `OpenRouterConfig.models` in `config.py`, or from `OPENROUTER_MODELS` in `.env` if you set it (comma-separated OpenRouter ids such as `openai/gpt-6.2-sol,google/gemini-3.8-flash`). The defaults were picked from OpenRouter's catalogue in November 2026; models come and go, so edit the list to taste.
+- **Other OpenRouter model…** opens a search over OpenRouter's whole catalogue with prices per million tokens. A model you add is remembered in this browser; the ✕ button next to the picker removes it.
+- **Reasoning effort**: the Effort picker shows only the levels the selected model supports (from OpenRouter's catalogue, for example `low` to `high`, or `none` to turn reasoning off) and defaults to the model's own default. Models whose reasoning is optional but has no effort levels (such as Nemotron) get a **Thinking** on/off switch instead, on by default. Models without reasoning control hide the picker.
+- **Thinking**: reasoning text that the model returns streams into the same collapsible block as Claude's. Some models reason without returning the text; then there is no block.
+- **Web search** works for models whose catalogue entry supports tools.
+- **Cost**: each turn's details card shows the tokens and the cost OpenRouter reported for it.
+
+Requests go to OpenRouter's Chat Completions API (`openrouter.py`, plain `httpx`). OpenRouter decides which upstream provider serves the model; the details card shows the model id it reports.
 
 ## Calculator tool
 
@@ -302,9 +381,17 @@ The TTS functionality requires `kokoro-onnx>=0.6.0`. Earlier versions (0.4.7-0.5
 
 ## Project files
 
+- `cloud.py` — Claude provider: streamed requests with adaptive thinking and effort, the tool loop, refusal fallback, and error messages.
+- `openrouter.py` — OpenRouter provider: model catalogue (names, effort levels, tool support, prices), streamed Chat Completions with reasoning and the web search tool loop, and error messages.
+- `cloud_tools.py` — the tools shared by both cloud providers (`web_search`, `calculator`, `run_python`): definitions in each API's format, per-answer limits, parallel execution, the calculator audit log, and the system-prompt filling.
+- `web_search.py` — the Tavily search behind the `web_search` tool.
+- `tools/python_sandbox.py` and `tools/python_sandbox_worker.py` — the `run_python` sandbox: static checks, OS limits (Windows Job Object or POSIX resource limits), and the restricted child process.
+- `common.py` — lightweight helpers (`utc_now`, `strip_think_tags`) that import nothing heavy.
+- `prompts/system_prompt.md` — the cloud models' system prompt.
+- `.env.example` — template for `.env` (API keys).
 - `engine.py` — shared chat engine: parallel model loading, prompt construction, Best-of-N generation and selection, RAG retrieval, and the calculator flow. Used by both the CLI and the web app; turns run one at a time on the GPU.
 - `run.py` — interactive command-line chat on top of the engine.
-- `web_backend.py` — FastAPI chat API, local conversation persistence, and TTS streaming on top of the engine.
+- `web_backend.py` — FastAPI chat API (`/chat/stream` Server-Sent Events, `/chat` JSON, `/models`, `/openrouter/models`), local conversation persistence, lazy loading of the local engine, and TTS streaming.
 - `model_files.py` — startup check of which model files are missing, their sizes, and free disk space.
 - `static/` — web chat UI with conversation history and per-turn calculator/candidate metadata.
 - `config.py` — model, generation, scoring, calculator, RAG, TTS, and stop-sequence settings.
@@ -385,35 +472,7 @@ This session was recorded with the previous RAG dataset (`rag-datasets/rag-mini-
 
 - The implementation loads the full model onto the CUDA device; it does not currently configure quantization, CPU offloading, or automatic device mapping.
 - EOS ends generation normally. Configured stop strings are a fallback: the decoded output is cut where one appears at the start of a line (for example a fake `User:` turn), so ordinary text such as "the user: …" is not truncated. Generation itself may continue beyond a stop string until EOS or the token limit.
-- The web server handles chat requests in a worker thread, so a long generation does not block TTS streaming or `/health`. Errors are returned as HTTP 500 with a `detail` message, and requests that arrive while the model is still loading get HTTP 503.
-
-## AI assistance disclosure
-
-Some commits in this repository carry a `Co-Authored-By: Claude …` line. This section explains what that means and what it does not.
-
-**Scope.** Claude (Anthropic's Claude Opus 5.5, used through the Claude Code CLI) helped with one round of changes, merged as PR #11 (commit `e4740c4`). The project's design and its earlier implementation (the Best-of-N sampler with calibrated scoring, the restricted calculator, RAG, Kokoro TTS, and the web UI) predate that work. See the Git history for details.
-
-**What the maintainer did.** The work was directed and reviewed by the maintainer, not generated unattended:
-
-- Asked for a review of the codebase and chose which findings to act on.
-- Found and reported the problems that drove the changes: the calculator timeouts, and calculator calls on non-math questions such as "GPT-3".
-- Made the design decisions:
-  - let the model decide when to use the calculator, instead of a keyword detector;
-  - load missing models concurrently;
-  - replace the RAG dataset with `FreedomIntelligence/RAG-Instruct`;
-  - cap it at 12,000 rows, with a hard error if the loaded row count differs;
-  - stream the dataset rather than download it.
-- Stopped runs that conflicted with local constraints (limited disk space).
-- Tested the result locally, then reviewed and merged the pull request.
-
-**What Claude did.** Within those decisions, Claude:
-
-- Analyzed the code and found the root causes. For example, the calculator subprocess re-imported torch and sentence-transformers on every call.
-- Wrote the implementation: the shared `engine.py`, the persistent calculator worker, memory-light scoring, parallel startup, streamed RAG loading, and the web fixes.
-- Ran the verification checks described in the PR, such as calculator timing and scoring equivalence on the GPU.
-- Updated this README.
-
-**Responsibility.** All AI-assisted changes were reviewed before merging, and the maintainer remains responsible for the code. Known limitations, including those of the AI-assisted parts (see the calculator's *Known limitation* note), are documented above rather than hidden.
+- The web server handles chat requests in a worker thread, so a long generation does not block TTS streaming or `/health`. On `/chat/stream`, failures arrive as an `error` event with a `detail` message (for example a missing or rejected API key); `/chat` returns HTTP 502 for cloud errors and 500 for other failures. A message sent to the local model while it is loading waits for the load to finish.
 
 ## License
 

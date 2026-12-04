@@ -1,6 +1,12 @@
 """FastAPI web chat: conversation storage, chat API, and streaming TTS.
 
-Model loading, Best-of-N selection, RAG, and the calculator flow live in engine.py.
+Three kinds of model answer chat messages:
+- Claude (cloud.py), the default. Needs ANTHROPIC_API_KEY in .env.
+- OpenRouter models (openrouter.py): models from many vendors through one
+  OPENROUTER_API_KEY. Model ids in this API are "openrouter:<OpenRouter id>".
+- The local Qwen engine (engine.py: Best-of-N selection, RAG, calculator). It is
+  loaded on the first message sent to it, not at startup, so torch and the model
+  stay out of memory until you actually use them.
 """
 
 import asyncio
@@ -14,23 +20,39 @@ import traceback
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
+
+from dotenv import load_dotenv
+
+PROJECT_DIR = Path(__file__).resolve().parent
+# Values already set in the environment win over .env.
+load_dotenv(PROJECT_DIR / ".env")
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from config import TTSConfig
-from engine import ChatEngine, utc_now
+from cloud import ClaudeProvider, CloudError, anthropic_configured
+from common import strip_think_tags, utc_now
+from config import LOCAL_MODEL_ID, OPENROUTER_PREFIX, ChatConfig, CloudConfig, OpenRouterConfig, TTSConfig
+from openrouter import ALLOWED_EFFORTS as OPENROUTER_EFFORTS, OpenRouterProvider, openrouter_configured
+from cloud_tools import CloudTools
+from web_search import WebSearch, tavily_configured
 from tools.tts import VOICES as TTS_VOICES, get_tts, list_voices as tts_list_voices, warm_up as tts_warm_up
 
 TTS_CONFIG = TTSConfig()
+CLOUD_CONFIG = CloudConfig()
+OPENROUTER_CONFIG = OpenRouterConfig()
+LOCAL_CONFIG = ChatConfig()
 
 
 class ChatRequest(BaseModel):
     message: str
     conversation_id: Optional[str] = None
+    # A Claude model id, "openrouter:<id>", or "local"; defaults to default_model_id().
+    model: Optional[str] = None
+    effort: Optional[str] = None  # reasoning effort for cloud models; ignored by the local model
 
 
 class ConversationStore:
@@ -126,8 +148,18 @@ class ConversationStore:
             return json.loads(json.dumps(conversation))
 
 
-engine: Optional[ChatEngine] = None
-conversation_store = ConversationStore(Path(__file__).resolve().parent / "conversation_history.json")
+conversation_store = ConversationStore(PROJECT_DIR / "conversation_history.json")
+# Tools shared by the cloud models: Tavily web search, the restricted calculator,
+# and sandboxed Python verification scripts.
+web_search = WebSearch(CLOUD_CONFIG.web_search_max_results, CLOUD_CONFIG.web_search_snippet_chars)
+cloud_tools = CloudTools(CLOUD_CONFIG, web_search)
+cloud_provider = ClaudeProvider(CLOUD_CONFIG, cloud_tools)
+openrouter_provider = OpenRouterProvider(OPENROUTER_CONFIG, CLOUD_CONFIG, cloud_tools)
+
+# The local engine (torch, the Qwen model, RAG) is created on the first message
+# sent to the local model. engine.py is imported only then, too.
+_local_engine = None
+_local_engine_lock = threading.Lock()
 
 # Bind to localhost by default so other machines on the network cannot read or
 # delete conversations. Set LOCALQWEN_HOST=0.0.0.0 to expose it deliberately.
@@ -135,21 +167,48 @@ HOST = os.environ.get("LOCALQWEN_HOST", "127.0.0.1")
 PORT = int(os.environ.get("LOCALQWEN_PORT", "8000"))
 
 
+def local_model_label() -> str:
+    name = LOCAL_CONFIG.local_model_path or LOCAL_CONFIG.model_name
+    name = Path(name).name if LOCAL_CONFIG.local_model_path else name.split("/")[-1]
+    return f"{name.removesuffix('-GGUF')} (local)"
+
+
+def default_model_id() -> str:
+    """Claude Sonnet 5.5, or the default OpenRouter model when only OpenRouter has a key."""
+    if not anthropic_configured() and openrouter_configured() and OPENROUTER_CONFIG.default_model:
+        return OPENROUTER_PREFIX + OPENROUTER_CONFIG.default_model
+    return CLOUD_CONFIG.default_model
+
+
+def get_local_engine():
+    """Load the local engine once, on first use. A failed load is retried next time."""
+    global _local_engine
+    with _local_engine_lock:
+        if _local_engine is None:
+            from engine import ChatEngine  # imports torch/transformers only now
+            _local_engine = ChatEngine(LOCAL_CONFIG)
+        return _local_engine
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global engine
-    print("Loading model on startup...")
+    print(
+        f"Default model: {default_model_id()}. "
+        f"Anthropic API key: {'set' if anthropic_configured() else 'NOT set (add it to .env)'}. "
+        f"OpenRouter API key: {'set' if openrouter_configured() else 'not set'}. "
+        f"Tavily web search: {'on' if tavily_configured() else 'off (no TAVILY_API_KEY)'}."
+    )
+    print("The local model is not loaded until you send it a message.")
     try:
         kokoro_version = importlib.metadata.version("kokoro-onnx")
         print(f"kokoro-onnx version: {kokoro_version}")
     except importlib.metadata.PackageNotFoundError:
         print("kokoro-onnx version: not installed")
 
-    # TTS (download if missing + load) runs alongside the LLM and RAG loading.
-    # The server does not wait for it: a /tts request that arrives first simply
-    # waits for the same load to finish.
+    # TTS (download if missing + load) runs in the background. The server does
+    # not wait for it: a /tts request that arrives first simply waits for the
+    # same load to finish.
     tts_task = asyncio.create_task(asyncio.to_thread(tts_warm_up)) if TTS_CONFIG.enabled else None
-    engine = await asyncio.to_thread(ChatEngine, None, TTS_CONFIG.enabled)
     yield
     if tts_task is not None and not tts_task.done():
         tts_task.cancel()  # the worker thread finishes on its own; this only drops the handle
@@ -188,44 +247,201 @@ def delete_conversation(conversation_id: str):
     return {"deleted": True, "conversation_id": conversation_id}
 
 
-# Plain `def` endpoints run in FastAPI's thread pool, so a long generation no
-# longer blocks the event loop (TTS streaming and /health keep working).
-# ChatEngine.respond serialises GPU work with its own lock.
-@app.post("/chat")
-def chat(request: ChatRequest):
-    if engine is None:
-        raise HTTPException(status_code=503, detail="Model is still loading")
+@app.get("/models")
+def list_models():
+    """Models the UI can offer, each with its reasoning-effort options.
+
+    OpenRouter models appear only when OPENROUTER_API_KEY is set; their effort
+    levels and tool support come from OpenRouter's model catalogue.
+    """
+    claude_ready = anthropic_configured()
+    models = [
+        {
+            "id": model_id,
+            "label": label,
+            "provider": "anthropic",
+            "available": claude_ready,
+            "efforts": list(CLOUD_CONFIG.effort_levels),
+            "default_effort": CLOUD_CONFIG.default_effort,
+            "tools": True,
+        }
+        for model_id, label in CLOUD_CONFIG.models.items()
+    ]
+    if openrouter_configured():
+        models.extend(openrouter_provider.picker_models())
+    models.append({
+        "id": LOCAL_MODEL_ID,
+        "label": local_model_label(),
+        "provider": "local",
+        "available": True,
+        "loaded": _local_engine is not None,
+        "efforts": [],
+        "default_effort": None,
+        "tools": False,
+    })
+    return {
+        "default_model": default_model_id(),
+        "models": models,
+        "anthropic_configured": claude_ready,
+        "openrouter_configured": openrouter_configured(),
+        "openrouter_catalogue_error": openrouter_provider.catalogue_error,
+        "web_search": tavily_configured(),
+        "calculator": CLOUD_CONFIG.enable_calculator,
+        "python": CLOUD_CONFIG.enable_python,
+    }
+
+
+@app.get("/openrouter/models")
+def list_openrouter_models():
+    """Every model in OpenRouter's catalogue, for the "Other OpenRouter model" search."""
+    if not openrouter_configured():
+        raise HTTPException(status_code=400, detail="OPENROUTER_API_KEY is not set in .env")
+    models = openrouter_provider.all_models()
+    if not models and openrouter_provider.catalogue_error:
+        raise HTTPException(status_code=502, detail=openrouter_provider.catalogue_error)
+    return {"models": models}
+
+
+def _history(conversation: dict) -> list:
+    """(user, assistant) pairs with <think> blocks removed; both models get plain text."""
+    history = []
+    messages = conversation["messages"]
+    for index in range(0, len(messages) - 1, 2):
+        user_message, assistant_message = messages[index:index + 2]
+        if user_message["role"] == "user" and assistant_message["role"] == "assistant":
+            history.append((user_message["content"], strip_think_tags(assistant_message["content"])))
+    return history
+
+
+def _local_turn(question: str, history: list) -> Iterator[dict]:
+    if _local_engine is None:
+        yield {"type": "status", "text": "Loading the local model (first use; this can take a while)…"}
+    engine = get_local_engine()
+    yield {"type": "status", "text": "Generating candidates and checking calculations…"}
+    response, metadata = engine.respond(question, history)
+    metadata.update({"provider": "local", "model_id": LOCAL_MODEL_ID})
+    yield {"type": "final", "response": response, "metadata": metadata}
+
+
+def _turn_events(request: ChatRequest, history: list) -> Iterator[dict]:
+    model = request.model or default_model_id()
+    if model == LOCAL_MODEL_ID:
+        return _local_turn(request.message, history)
+    if model.startswith(OPENROUTER_PREFIX):
+        return openrouter_provider.stream_turn(request.message, history, model=model, effort=request.effort)
+    return cloud_provider.stream_turn(request.message, history, model=model, effort=request.effort)
+
+
+def _prepare(request: ChatRequest) -> dict:
+    if not request.message.strip():
+        raise HTTPException(status_code=400, detail="Message is empty")
+    model = request.model or default_model_id()
+    if model.startswith(OPENROUTER_PREFIX):
+        # A level the model doesn't support falls back to its default (with a notice).
+        if request.effort and request.effort not in OPENROUTER_EFFORTS:
+            raise HTTPException(status_code=400, detail=f"Unknown reasoning effort: {request.effort}")
+        if not openrouter_provider.knows(model.removeprefix(OPENROUTER_PREFIX)):
+            raise HTTPException(status_code=400, detail=f"Unknown OpenRouter model: {model}")
+    elif model != LOCAL_MODEL_ID:
+        if model not in CLOUD_CONFIG.models:
+            raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
+        if request.effort and request.effort not in CLOUD_CONFIG.effort_levels:
+            raise HTTPException(status_code=400, detail=f"Unknown reasoning effort: {request.effort}")
     conversation = (
         conversation_store.get(request.conversation_id)
         if request.conversation_id else conversation_store.create()
     )
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    return conversation
 
-    history = []
-    messages = conversation["messages"]
-    for index in range(0, len(messages) - 1, 2):
-        user_message, assistant_message = messages[index:index + 2]
-        if user_message["role"] == "user" and assistant_message["role"] == "assistant":
-            history.append((user_message["content"], assistant_message["content"]))
 
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+# Plain `def` endpoints (and sync generators) run in FastAPI's thread pool, so a
+# long generation does not block the event loop (TTS streaming and /health keep
+# working). ChatEngine.respond serialises GPU work with its own lock.
+@app.post("/chat/stream")
+def chat_stream(request: ChatRequest):
+    """Answer one message as Server-Sent Events.
+
+    Events: conversation, status, thinking_start, thinking, thinking_end, text,
+    tool_call, tool_result, fallback, notice, then done (or error).
+    """
+    conversation = _prepare(request)
+    history = _history(conversation)
+
+    def events():
+        yield _sse("conversation", {"conversation_id": conversation["id"]})
+        final = None
+        try:
+            for event in _turn_events(request, history):
+                if event["type"] == "final":
+                    final = event
+                    break
+                yield _sse(event["type"], event)
+        except CloudError as exc:
+            yield _sse("error", {"detail": str(exc)})
+            return
+        except Exception as exc:
+            traceback.print_exc()
+            yield _sse("error", {"detail": f"Generation failed: {exc}"})
+            return
+        if final is None:
+            yield _sse("error", {"detail": "The model returned no answer."})
+            return
+        conversation_store.append_turn(conversation["id"], request.message, final["response"], final["metadata"])
+        yield _sse("done", {
+            "conversation_id": conversation["id"],
+            "response": final["response"],
+            "metadata": final["metadata"],
+        })
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/chat")
+def chat(request: ChatRequest):
+    """Non-streaming variant: same turn, returned as one JSON object."""
+    conversation = _prepare(request)
+    history = _history(conversation)
+    final = None
     try:
-        response, metadata = engine.respond(request.message, history)
+        for event in _turn_events(request, history):
+            if event["type"] == "final":
+                final = event
+                break
+    except CloudError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Generation failed: {exc}") from exc
+    if final is None:
+        raise HTTPException(status_code=500, detail="The model returned no answer.")
 
-    conversation_store.append_turn(conversation["id"], request.message, response, metadata)
+    conversation_store.append_turn(conversation["id"], request.message, final["response"], final["metadata"])
     return {
         "conversation_id": conversation["id"],
-        "response": response,
-        "metadata": metadata,
+        "response": final["response"],
+        "metadata": final["metadata"],
     }
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_loaded": engine is not None}
+    return {
+        "status": "ok",
+        "local_model_loaded": _local_engine is not None,
+        "anthropic_configured": anthropic_configured(),
+        "openrouter_configured": openrouter_configured(),
+        "web_search": tavily_configured(),
+    }
 
 
 @app.get("/tts/voices")

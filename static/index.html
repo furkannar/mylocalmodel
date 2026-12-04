@@ -15,6 +15,20 @@
                 <h1>Local Qwen Chat</h1>
             </div>
             <div class="header-controls">
+                <label class="voice-label" for="modelSelect">🧠 Model</label>
+                <select id="modelSelect" class="voice-select model-select" title="Model that answers your next message">
+                    <option value="">Loading models…</option>
+                </select>
+                <button type="button" id="openrouterRemove" class="picker-button" title="Remove this OpenRouter model from the list" hidden>✕</button>
+                <span id="openrouterPicker" class="openrouter-picker" hidden>
+                    <input id="openrouterSearch" class="voice-select openrouter-search" list="openrouterModels"
+                           placeholder="Search OpenRouter models" autocomplete="off" aria-label="OpenRouter model">
+                    <datalist id="openrouterModels"></datalist>
+                    <button type="button" id="openrouterAdd" class="picker-button">Add</button>
+                    <button type="button" id="openrouterCancel" class="picker-button">Cancel</button>
+                </span>
+                <label class="voice-label" for="effortSelect" id="effortLabel">Effort</label>
+                <select id="effortSelect" class="voice-select" title="Reasoning effort: higher thinks longer and costs more"></select>
                 <label class="voice-label" for="voiceSelect">🔊 Voice</label>
                 <select id="voiceSelect" class="voice-select" title="TTS voice">
                     <option value="">Loading voices…</option>
@@ -38,12 +52,12 @@
                     <input
                         type="text"
                         id="messageInput"
-                        placeholder="Ask a question; arithmetic problems use the calculator"
+                        placeholder="Ask anything"
                         autocomplete="off"
                     >
                     <button type="submit" id="sendButton">Send</button>
                 </form>
-                <p class="input-hint">Expressions, calculator results, and generation details are saved with each turn.</p>
+                <p class="input-hint" id="inputHint">Thinking, searches, and generation details are saved with each turn.</p>
             </div>
         </main>
     </div>
