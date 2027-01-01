@@ -54,7 +54,7 @@ The final price is **$64.80**. This is the calculator format used in the system'
 - Enough GPU memory for the selected model and the batched candidates.
 
 > [!IMPORTANT]
-> The default `q4_k_m` GGUF file is loaded through Transformers and dequantized into a float16 PyTorch model for generation and scoring. Its quantized file size does not represent its runtime VRAM use; expect substantially higher GPU memory use than the GGUF file size. This is not llama.cpp inference and does not keep the model in its packed GGUF format.
+> The default model is stored in 4-bit NF4 and stays 4-bit in GPU memory through `bitsandbytes`. The KV cache for the batched candidates needs additional memory. Setting `gguf_file` loads a GGUF file instead, but Transformers dequantizes GGUF weights to float16, so that saves no VRAM and requires `quantization = "none"`. This is not llama.cpp inference.
 
 Python dependencies are listed in `requirements.txt`:
 
@@ -63,7 +63,9 @@ Python dependencies are listed in `requirements.txt`:
 - `sentencepiece`
 - `tiktoken`
 - `sympy` (symbolic calculator operations)
-- `gguf` (loading GGUF weights through Transformers)
+- `bitsandbytes` and `accelerate` (4-bit/8-bit quantized model loading)
+- `gguf` (optional: loading GGUF weights through Transformers)
+- `llama-cpp-python` (local GGUF models in the web app; prebuilt CUDA 12 wheel)
 - `fastapi` and `uvicorn` (web interface)
 - `datasets` (streaming the RAG dataset from the Hugging Face Hub)
 - `sentence-transformers` (dense vector embeddings for semantic retrieval)
@@ -106,7 +108,7 @@ Start the command-line chat:
 python run.py
 ```
 
-The default model is `Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF`, using its `q4_k_m` file. Transformers downloads the model from Hugging Face on the first run unless `local_model_path` is set in `config.py` to a local Transformers model directory. Type `quit` or `exit` to end the session.
+The default model is `unsloth/Qwen2.5-Coder-1.5B-Instruct-bnb-4bit`, a 4-bit version of `Qwen/Qwen2.5-Coder-1.5B-Instruct`. Transformers downloads the model from Hugging Face on the first run unless `local_model_path` is set in `config.py` to a local Transformers model directory. Type `quit` or `exit` to end the session.
 
 To use the web chat with the conversation sidebar, put your API keys in `.env` (see [Cloud models (Claude)](#cloud-models-claude); the local model needs no key), start the API and UI with `python web_backend.py`, then open `http://127.0.0.1:8000` in your browser. Pick the model in the header: Claude Sonnet 5.5 is the default (or Nemotron 3.5 Super VL through OpenRouter if only `OPENROUTER_API_KEY` is set). The server listens on `127.0.0.1` only, so other machines on your network cannot read or delete your conversations. To expose it deliberately, set `LOCALQWEN_HOST=0.0.0.0` (and optionally `LOCALQWEN_PORT`) before starting it.
 
@@ -116,7 +118,7 @@ At startup the app checks which files are already on disk and prints what is mis
 
 ```text
 Downloading 3 missing item(s) in parallel:
-  - LLM Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf (~1.04 GB)
+  - LLM unsloth/Qwen2.5-Coder-1.5B-Instruct-bnb-4bit (~1.06 GB)
   - Embedding model sentence-transformers/all-MiniLM-L6-v2 (~0.10 GB)
   - RAG dataset FreedomIntelligence/RAG-Instruct, first 12000 rows (to build the index) (streamed, not stored on disk)
 ```
@@ -129,8 +131,9 @@ Edit the defaults in `config.py` (`ChatConfig`) before launching. Common setting
 
 | Setting | Default                                   | Purpose |
 | --- |-------------------------------------------| --- |
-| `model_name` | `Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF`   | Hugging Face model repository |
-| `gguf_file` | `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf` | GGUF quantization file loaded from the repository |
+| `model_name` | `unsloth/Qwen2.5-Coder-1.5B-Instruct-bnb-4bit` | Hugging Face model repository |
+| `quantization` | `4bit` | `4bit`, `8bit` or `none` (float16), applied while loading; an already quantized checkpoint keeps its own settings |
+| `gguf_file` | empty | Optional GGUF file in the repository; dequantized to float16, so it requires `quantization = "none"` |
 | `local_model_path` | empty                                     | Local Transformers model directory; takes precedence over the Hub model and GGUF file |
 | `attention_implementation` | `sdpa`                                    | PyTorch scaled dot product attention; uses a fused CUDA attention kernel when supported |
 | `best_of_n` | `4`                                       | Number of candidates generated in one batch |
@@ -175,6 +178,19 @@ The web chat can send a message to Claude instead of the local model. Choose the
 | Claude Sonnet 5.5 | `claude-sonnet-5-5` | Default. Fast and capable. |
 | Claude Opus 5.5 | `claude-opus-5-5` | Most capable in the picker; costs about twice as much per token. |
 | Local Qwen | `local` | Loaded on its first message (GPU). This choice is not restored after a page reload, so the model only loads when you pick it. |
+| Phi-4-mini-reasoning Q4_K_M | `local:phi-4-mini-reasoning` | Local GGUF model; see [Local GGUF models](#local-gguf-models-llamacpp). |
+
+### Local GGUF models (llama.cpp)
+
+GGUF models in the web app's **Local GPU** group run through `llama-cpp-python`, which keeps the weights quantized in VRAM. Phi-4-mini-reasoning (`unsloth/Phi-4-mini-reasoning-GGUF`, 2.49 GB download) is included. `requirements.txt` installs the prebuilt CUDA wheel (about 0.6 GB). To install only that package:
+
+```bash
+pip install llama-cpp-python==0.3.35 --only-binary llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu125
+```
+
+Keep the pinned version unless you have checked a newer one: some published wheels need AVX-512, which most Intel Core CPUs lack, and crash with Windows error `0xc000001d`.
+
+It uses the CUDA 12 libraries bundled with PyTorch, so it needs a `cu12x` PyTorch build. The model downloads and loads on its first message. Only one local model stays in GPU memory: sending a message to another one unloads it. These models stream their thinking and answer, and do not use Best-of-N, RAG, or the calculator. Add models or change the context length and sampling in `GGUF_MODELS` in `config.py`. The CLI (`run.py`) uses the Qwen model only.
 
 ### API keys (`.env`)
 
@@ -390,6 +406,7 @@ The TTS functionality requires `kokoro-onnx>=0.6.0`. Earlier versions (0.4.7-0.5
 - `prompts/system_prompt.md` — the cloud models' system prompt.
 - `.env.example` — template for `.env` (API keys).
 - `engine.py` — shared chat engine: parallel model loading, prompt construction, Best-of-N generation and selection, RAG retrieval, and the calculator flow. Used by both the CLI and the web app; turns run one at a time on the GPU.
+- `llama_engine.py` — local GGUF models through llama.cpp, with streamed thinking.
 - `run.py` — interactive command-line chat on top of the engine.
 - `web_backend.py` — FastAPI chat API (`/chat/stream` Server-Sent Events, `/chat` JSON, `/models`, `/openrouter/models`), local conversation persistence, lazy loading of the local engine, and TTS streaming.
 - `model_files.py` — startup check of which model files are missing, their sizes, and free disk space.
@@ -470,7 +487,7 @@ This session was recorded with the previous RAG dataset (`rag-datasets/rag-mini-
 
 ## Notes
 
-- The implementation loads the full model onto the CUDA device; it does not currently configure quantization, CPU offloading, or automatic device mapping.
+- The implementation loads the full model onto the CUDA device; it does not use CPU offloading or split the model across devices.
 - EOS ends generation normally. Configured stop strings are a fallback: the decoded output is cut where one appears at the start of a line (for example a fake `User:` turn), so ordinary text such as "the user: …" is not truncated. Generation itself may continue beyond a stop string until EOS or the token limit.
 - The web server handles chat requests in a worker thread, so a long generation does not block TTS streaming or `/health`. On `/chat/stream`, failures arrive as an `error` event with a `detail` message (for example a missing or rejected API key); `/chat` returns HTTP 502 for cloud errors and 500 for other failures. A message sent to the local model while it is loading waits for the load to finish.
 

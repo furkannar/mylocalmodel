@@ -85,6 +85,35 @@ class OpenRouterConfig:
 
 
 @dataclass
+class GGUFModelConfig:
+    """A local GGUF model run by llama.cpp (llama_engine.py), web app only."""
+
+    label: str
+    repo_id: str
+    filename: str
+    # Prompt + answer. For Phi-4-mini the KV cache takes about 2 GB of VRAM at 16K.
+    context_length: int = 16_384
+    max_new_tokens: int = 8_192  # includes the model's thinking
+    temperature: float = 0.8
+    top_p: float = 0.95
+    top_k: int = 0  # 0 disables
+    min_p: float = 0.0
+    repeat_penalty: float = 1.0  # 1.0 disables; penalties hurt long reasoning
+    stop: Tuple[str, ...] = ()
+
+
+# Extra entries in the "Local GPU" group of the model picker: model id -> settings.
+GGUF_MODELS: Dict[str, GGUFModelConfig] = {
+    "local:phi-4-mini-reasoning": GGUFModelConfig(
+        label="Phi-4-mini-reasoning Q4_K_M (local)",
+        repo_id="unsloth/Phi-4-mini-reasoning-GGUF",
+        filename="Phi-4-mini-reasoning-Q4_K_M.gguf",
+        stop=("<|end|>",),
+    ),
+}
+
+
+@dataclass
 class TTSConfig:
     """Configuration for the Kokoro TTS tool."""
 
@@ -117,8 +146,14 @@ class RAGConfig:
 class ChatConfig:
     """Configuration shared by the CLI and the web chat."""
 
-    model_name: str = "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF"
-    gguf_file: str = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
+    # Pre-quantized to 4-bit NF4 (~1.1 GB download); the weights stay 4-bit in VRAM.
+    model_name: str = "unsloth/Qwen2.5-Coder-1.5B-Instruct-bnb-4bit"
+    # bitsandbytes quantization applied while loading: "4bit", "8bit" or "none" (float16).
+    # A checkpoint that is already quantized, like the default, keeps its own settings.
+    quantization: str = "4bit"
+    # Optional GGUF file in the model_name repository. Transformers dequantizes GGUF
+    # weights to float16, so this saves no VRAM and requires quantization = "none".
+    gguf_file: str = ""
     local_model_path: str = r""  # If set, uses local model path instead of downloading from HF
     attention_implementation: str = "sdpa"  # PyTorch fused attention when supported by CUDA hardware
     system_prompt: str = (

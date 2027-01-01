@@ -74,7 +74,7 @@ function allModels() {
     ];
 }
 
-async function loadModels() {
+async function loadModels(keepSelection = null) {
     try {
         const response = await fetch('/models');
         modelInfo = await response.json();
@@ -86,7 +86,8 @@ async function loadModels() {
     // loaded unless it is picked deliberately for a message.
     const savedModel = localStorage.getItem('localqwen-model');
     const restorable = allModels().some((m) => m.id === savedModel && m.provider !== 'local' && m.available);
-    modelSelect.value = restorable ? savedModel : modelInfo.default_model;
+    const keep = keepSelection && allModels().some((m) => m.id === keepSelection);
+    modelSelect.value = keep ? keepSelection : (restorable ? savedModel : modelInfo.default_model);
     lastModelValue = modelSelect.value;
     updateModelControls();
 }
@@ -101,7 +102,7 @@ function renderModelOptions() {
         models.filter((m) => m.provider === provider).forEach((m) => {
             const opt = document.createElement('option');
             opt.value = m.id;
-            opt.textContent = m.label + (m.available ? '' : ' (needs API key)');
+            opt.textContent = m.label + (m.available ? '' : (m.provider === 'local' ? ' (needs setup)' : ' (needs API key)'));
             optgroup.appendChild(opt);
         });
         if (provider === 'openrouter' && modelInfo.openrouter_configured) {
@@ -146,6 +147,13 @@ function updateModelControls() {
     const isLocal = modelSelect.value === LOCAL_MODEL_ID;
     updateEffortOptions(isLocal ? null : model);
     openrouterRemove.hidden = !model?.custom;
+    if (model?.provider === 'local' && !isLocal) {
+        messageInput.placeholder = `Ask ${model.label}`;
+        inputHint.textContent = model.unavailable_reason
+            || `${model.loaded ? 'Loaded.' : 'Loads on your first message to it and replaces any other loaded local model.'} `
+                + 'Thinking: always on. No calculator, RAG or web search.';
+        return;
+    }
     if (isLocal) {
         messageInput.placeholder = 'Ask the local model; arithmetic problems use the calculator';
         inputHint.textContent = model?.loaded
@@ -469,7 +477,10 @@ async function sendMessage(question, assistantId) {
         renderAssistantMessage(assistantId, finalData.response || '', finalData.metadata || {});
         const cleanTitle = question.replace(/\s+/g, ' ').trim();
         conversationTitle.textContent = cleanTitle ? (cleanTitle.slice(0, 58) + (cleanTitle.length > 58 ? '…' : '')) : 'New chat';
-        if (model === LOCAL_MODEL_ID) loadModels().catch(() => {}); // refresh the "loaded" hint
+        // Refresh the "loaded" hint; keep the picker on the model the user has selected.
+        if ((modelInfo.models || []).some((m) => m.id === model && m.provider === 'local')) {
+            loadModels(modelSelect.value).catch(() => {});
+        }
         await refreshConversationList();
     } catch (error) {
         if (error.name === 'AbortError') throw new Error('Request timed out after 20 minutes');
@@ -1229,6 +1240,15 @@ function renderMetadataCard(assistantId, metadata) {
         if (metadata.refusal) {
             appendMetadataLine(details, 'Refusal', metadata.refusal.category || 'no category given');
         }
+        content.appendChild(details);
+        return;
+    }
+    if (metadata.runtime === 'llama.cpp') {
+        appendMetadataLine(details, 'Runtime', `llama.cpp · ${metadata.gguf_file}`);
+        appendMetadataLine(details, 'Tokens out', `about ${metadata.generated_tokens}`);
+        appendMetadataLine(details, 'Context / new token limit', `${metadata.max_length} / ${metadata.max_new_tokens}`);
+        appendMetadataLine(details, 'Sampling', `temp ${metadata.generation.temperature}; top-p ${metadata.generation.top_p}`);
+        appendMetadataLine(details, 'Stop reason', metadata.stop_reason || '');
         content.appendChild(details);
         return;
     }

@@ -4,13 +4,14 @@ Three kinds of model answer chat messages:
 - Claude (cloud.py), the default. Needs ANTHROPIC_API_KEY in .env.
 - OpenRouter models (openrouter.py): models from many vendors through one
   OPENROUTER_API_KEY. Model ids in this API are "openrouter:<OpenRouter id>".
-- The local Qwen engine (engine.py: Best-of-N selection, RAG, calculator). It is
-  loaded on the first message sent to it, not at startup, so torch and the model
-  stay out of memory until you actually use them.
+- Local models: the Qwen engine (engine.py: Best-of-N selection, RAG, calculator)
+  and GGUF models run by llama.cpp (llama_engine.py). Each loads on the first
+  message sent to it, not at startup, and only one is kept in GPU memory at a time.
 """
 
 import asyncio
 import base64
+import gc
 import importlib.metadata
 import json
 import os
@@ -35,9 +36,10 @@ from pydantic import BaseModel
 
 from cloud import ClaudeProvider, CloudError, anthropic_configured
 from common import strip_think_tags, utc_now
-from config import LOCAL_MODEL_ID, OPENROUTER_PREFIX, ChatConfig, CloudConfig, OpenRouterConfig, TTSConfig
+from config import GGUF_MODELS, LOCAL_MODEL_ID, OPENROUTER_PREFIX, ChatConfig, CloudConfig, OpenRouterConfig, TTSConfig
 from openrouter import ALLOWED_EFFORTS as OPENROUTER_EFFORTS, OpenRouterProvider, openrouter_configured
 from cloud_tools import CloudTools
+from llama_engine import INSTALL_COMMAND, LlamaCppEngine, llama_cpp_installed
 from web_search import WebSearch, tavily_configured
 from tools.tts import VOICES as TTS_VOICES, get_tts, list_voices as tts_list_voices, warm_up as tts_warm_up
 
@@ -50,7 +52,7 @@ LOCAL_CONFIG = ChatConfig()
 class ChatRequest(BaseModel):
     message: str
     conversation_id: Optional[str] = None
-    # A Claude model id, "openrouter:<id>", or "local"; defaults to default_model_id().
+    # A Claude model id, "openrouter:<id>", "local", or a GGUF_MODELS id; defaults to default_model_id().
     model: Optional[str] = None
     effort: Optional[str] = None  # reasoning effort for cloud models; ignored by the local model
 
@@ -156,9 +158,12 @@ cloud_tools = CloudTools(CLOUD_CONFIG, web_search)
 cloud_provider = ClaudeProvider(CLOUD_CONFIG, cloud_tools)
 openrouter_provider = OpenRouterProvider(OPENROUTER_CONFIG, CLOUD_CONFIG, cloud_tools)
 
-# The local engine (torch, the Qwen model, RAG) is created on the first message
-# sent to the local model. engine.py is imported only then, too.
+# The local engine is created on the first message sent to a local model (engine.py
+# and torch are imported only then, too). One local model is loaded at a time so that
+# they don't compete for VRAM; the lock covers a whole turn, so a model is never
+# unloaded while it is answering.
 _local_engine = None
+_local_engine_id: Optional[str] = None
 _local_engine_lock = threading.Lock()
 
 # Bind to localhost by default so other machines on the network cannot read or
@@ -180,14 +185,35 @@ def default_model_id() -> str:
     return CLOUD_CONFIG.default_model
 
 
-def get_local_engine():
-    """Load the local engine once, on first use. A failed load is retried next time."""
-    global _local_engine
-    with _local_engine_lock:
-        if _local_engine is None:
+def _unload_local_engine() -> None:
+    global _local_engine, _local_engine_id
+    engine, _local_engine, _local_engine_id = _local_engine, None, None
+    if engine is None:
+        return
+    if isinstance(engine, LlamaCppEngine):
+        engine.close()
+    del engine
+    gc.collect()
+    import torch
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def get_local_engine(model_id: str):
+    """Return the engine for model_id, replacing a different loaded local model.
+
+    Call with _local_engine_lock held. A failed load is retried next time.
+    """
+    global _local_engine, _local_engine_id
+    if _local_engine_id != model_id:
+        _unload_local_engine()
+        if model_id == LOCAL_MODEL_ID:
             from engine import ChatEngine  # imports torch/transformers only now
             _local_engine = ChatEngine(LOCAL_CONFIG)
-        return _local_engine
+        else:
+            _local_engine = LlamaCppEngine(model_id, GGUF_MODELS[model_id])
+        _local_engine_id = model_id
+    return _local_engine
 
 
 @asynccontextmanager
@@ -198,7 +224,7 @@ async def lifespan(app: FastAPI):
         f"OpenRouter API key: {'set' if openrouter_configured() else 'not set'}. "
         f"Tavily web search: {'on' if tavily_configured() else 'off (no TAVILY_API_KEY)'}."
     )
-    print("The local model is not loaded until you send it a message.")
+    print("Local models are not loaded until you send them a message.")
     try:
         kokoro_version = importlib.metadata.version("kokoro-onnx")
         print(f"kokoro-onnx version: {kokoro_version}")
@@ -274,11 +300,27 @@ def list_models():
         "label": local_model_label(),
         "provider": "local",
         "available": True,
-        "loaded": _local_engine is not None,
+        "loaded": _local_engine_id == LOCAL_MODEL_ID,
         "efforts": [],
         "default_effort": None,
         "tools": False,
     })
+    gguf_ready = llama_cpp_installed()
+    models.extend(
+        {
+            "id": model_id,
+            "label": gguf.label,
+            "provider": "local",
+            "runtime": "llama.cpp",
+            "available": gguf_ready,
+            "unavailable_reason": None if gguf_ready else f"Needs llama-cpp-python: {INSTALL_COMMAND}",
+            "loaded": _local_engine_id == model_id,
+            "efforts": [],
+            "default_effort": None,
+            "tools": False,
+        }
+        for model_id, gguf in GGUF_MODELS.items()
+    )
     return {
         "default_model": default_model_id(),
         "models": models,
@@ -313,20 +355,25 @@ def _history(conversation: dict) -> list:
     return history
 
 
-def _local_turn(question: str, history: list) -> Iterator[dict]:
-    if _local_engine is None:
-        yield {"type": "status", "text": "Loading the local model (first use; this can take a while)…"}
-    engine = get_local_engine()
-    yield {"type": "status", "text": "Generating candidates and checking calculations…"}
-    response, metadata = engine.respond(question, history)
-    metadata.update({"provider": "local", "model_id": LOCAL_MODEL_ID})
-    yield {"type": "final", "response": response, "metadata": metadata}
+def _local_turn(question: str, history: list, model_id: str) -> Iterator[dict]:
+    with _local_engine_lock:
+        if _local_engine_id != model_id:
+            yield {"type": "status", "text": "Loading the local model (first use downloads it; this can take a while)…"}
+        engine = get_local_engine(model_id)
+        if model_id != LOCAL_MODEL_ID:
+            yield {"type": "status", "text": "Reading the prompt…"}
+            yield from engine.stream_turn(question, history)
+            return
+        yield {"type": "status", "text": "Generating candidates and checking calculations…"}
+        response, metadata = engine.respond(question, history)
+        metadata.update({"provider": "local", "model_id": LOCAL_MODEL_ID})
+        yield {"type": "final", "response": response, "metadata": metadata}
 
 
 def _turn_events(request: ChatRequest, history: list) -> Iterator[dict]:
     model = request.model or default_model_id()
-    if model == LOCAL_MODEL_ID:
-        return _local_turn(request.message, history)
+    if model == LOCAL_MODEL_ID or model in GGUF_MODELS:
+        return _local_turn(request.message, history, model)
     if model.startswith(OPENROUTER_PREFIX):
         return openrouter_provider.stream_turn(request.message, history, model=model, effort=request.effort)
     return cloud_provider.stream_turn(request.message, history, model=model, effort=request.effort)
@@ -342,7 +389,7 @@ def _prepare(request: ChatRequest) -> dict:
             raise HTTPException(status_code=400, detail=f"Unknown reasoning effort: {request.effort}")
         if not openrouter_provider.knows(model.removeprefix(OPENROUTER_PREFIX)):
             raise HTTPException(status_code=400, detail=f"Unknown OpenRouter model: {model}")
-    elif model != LOCAL_MODEL_ID:
+    elif model != LOCAL_MODEL_ID and model not in GGUF_MODELS:
         if model not in CLOUD_CONFIG.models:
             raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
         if request.effort and request.effort not in CLOUD_CONFIG.effort_levels:
@@ -438,6 +485,7 @@ def health():
     return {
         "status": "ok",
         "local_model_loaded": _local_engine is not None,
+        "local_model_id": _local_engine_id,
         "anthropic_configured": anthropic_configured(),
         "openrouter_configured": openrouter_configured(),
         "web_search": tavily_configured(),
