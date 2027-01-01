@@ -44,15 +44,39 @@ def _remote_size(repo_id: str, filename: str) -> Optional[int]:
         return None  # offline or unknown; the download itself will report the problem
 
 
+def _weights_cached(repo_id: str) -> bool:
+    return any(
+        _is_cached(repo_id, name)
+        for name in ("model.safetensors", "model.safetensors.index.json")
+    )
+
+
+def _remote_weights_size(repo_id: str) -> Optional[int]:
+    """Total size of a repository's safetensors files (one file or several shards)."""
+    try:
+        from huggingface_hub import HfApi
+        files = HfApi().model_info(repo_id, files_metadata=True).siblings or []
+        return sum(f.size or 0 for f in files if f.rfilename.endswith(".safetensors")) or None
+    except Exception:
+        return None
+
+
 def find_pending_downloads(config: ChatConfig, include_tts: bool = False) -> List[PendingDownload]:
     pending: List[PendingDownload] = []
     hub_cache = _hub_cache_dir()
 
-    if not config.local_model_path and not _is_cached(config.model_name, config.gguf_file):
+    if config.local_model_path:
+        pass
+    elif config.gguf_file:
+        if not _is_cached(config.model_name, config.gguf_file):
+            pending.append(PendingDownload(
+                f"LLM {config.model_name}/{config.gguf_file}",
+                _remote_size(config.model_name, config.gguf_file),
+                hub_cache,
+            ))
+    elif not _weights_cached(config.model_name):
         pending.append(PendingDownload(
-            f"LLM {config.model_name}/{config.gguf_file}",
-            _remote_size(config.model_name, config.gguf_file),
-            hub_cache,
+            f"LLM {config.model_name}", _remote_weights_size(config.model_name), hub_cache,
         ))
 
     if config.enable_rag:

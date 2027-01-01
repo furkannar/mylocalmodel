@@ -22,8 +22,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
+    BitsAndBytesConfig,
     LogitsProcessorList,
     TemperatureLogitsWarper,
     TopKLogitsWarper,
@@ -61,6 +63,22 @@ FEW_SHOT_EXAMPLES: List[List[Dict[str, str]]] = [
         {"role": "assistant", "content": "GPT-3 is a large language model released by OpenAI in 2020. It is a decoder-only transformer with about **175 billion parameters**."},
     ],
 ]
+
+
+def build_quantization_config(quantization: str) -> Optional[BitsAndBytesConfig]:
+    """Translate ChatConfig.quantization into a bitsandbytes config (None = float16)."""
+    if quantization == "none":
+        return None
+    if quantization == "4bit":
+        return BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+    if quantization == "8bit":
+        return BitsAndBytesConfig(load_in_8bit=True)
+    raise ValueError(f"Unknown quantization {quantization!r}; use '4bit', '8bit' or 'none'.")
 
 
 class ChatEngine:
@@ -102,18 +120,34 @@ class ChatEngine:
     def _load_llm(self):
         model_path = self.config.local_model_path or self.config.model_name
         print(f"[LLM] Loading model from: {model_path}...")
-        load_kwargs = {} if self.config.local_model_path else {"gguf_file": self.config.gguf_file}
+        quantization_config = build_quantization_config(self.config.quantization)
+        load_kwargs = {}
+        if self.config.gguf_file and not self.config.local_model_path:
+            if quantization_config is not None:
+                raise ValueError(
+                    "Transformers dequantizes GGUF files to float16, so gguf_file cannot be combined "
+                    f"with quantization={self.config.quantization!r}. Clear gguf_file and use a "
+                    "safetensors model, or set quantization='none'."
+                )
+            load_kwargs["gguf_file"] = self.config.gguf_file
         tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True, **load_kwargs)
+        if quantization_config is not None:
+            model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+            # An already quantized checkpoint carries its own settings; don't pass a second set.
+            if getattr(model_config, "quantization_config", None) is None:
+                load_kwargs["quantization_config"] = quantization_config
         model = AutoModelForCausalLM.from_pretrained(
             model_path,
             trust_remote_code=True,
             dtype=torch.float16,
             attn_implementation=self.config.attention_implementation,
+            # Place weights directly on the GPU; 8-bit models reject a later .to().
+            device_map={"": self.device},
             **load_kwargs,
-        ).to(self.device)
+        )
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-        print("[LLM] Model loaded.")
+        print(f"[LLM] Model loaded ({model.get_memory_footprint() / 1024 ** 3:.2f} GB of weights on {self.device}).")
         return tokenizer, model
 
     def _load_rag(self):
@@ -398,7 +432,8 @@ class ChatEngine:
             "timestamp_utc": started_at,
             "duration_seconds": round(time.perf_counter() - started, 6),
             "model_name": self.config.local_model_path or self.config.model_name,
-            "gguf_file": None if self.config.local_model_path else self.config.gguf_file,
+            "gguf_file": None if self.config.local_model_path else (self.config.gguf_file or None),
+            "quantization": self.config.quantization,
             "attention_implementation": self.config.attention_implementation,
             "tool_used": bool(tool_calls),
             "tool_calls": tool_calls,
